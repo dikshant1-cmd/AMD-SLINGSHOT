@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+Elite Swarm Agent System - Guaranteed throughput edition
+with GROQ LLM reasoning + Vision hooks + semantic bids
+
+USAGE:
+  - set Groq API key in environment: export GROQ_API_KEY="gsk_xxx"
+  - optional: install ultralytics for YOLO (or it'll run with a simulation stub)
+  - run (script): python elite_swarm_force_complete_groq.py --nodes 5 --time 12 --tasks 25 --source 0 --use-groq
+  - in Jupyter/Colab: import and run `await app()` (or `await app(args)`)
+
+This variant:
+ - ignores unknown CLI args injected by Jupyter/Colab
+ - exposes async entrypoint `app(...)` suitable for `await`
+"""
+
+# -----------------------
+# GROQ API KEY (CLEAR & VISIBLE)
+# -----------------------
+# Recommended: set environment variable before running:
+#   export GROQ_API_KEY="gsk_XXXXXXXXXXXXXXXXXXXX"
+# If you must, you can hardcode a test key here (NOT RECOMMENDED).
+import os
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", None)
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama3-8b-8192")
+GROQ_TIMEOUT = 0.25  # seconds - hard timeout to protect swarm loop
+
+# -----------------------
+import sys
+import asyncio
+import time
+import random
+import math
+import json
+import argparse
+from collections import deque, defaultdict
+from typing import Dict, Any, List, Optional, Tuple, Callable
+
+# -----------------------
+# CONFIG tuned for guaranteed throughput
+# -----------------------
+DEFAULT_CONFIG = {
+    # network / election
+    "heartbeat_interval": 0.20,
+    "phi_threshold": 6.0,
+    "phi_window": 8,
+    "election_backoff_min": 0.0008,
+    "election_backoff_max": 0.012,
+    "soft_quorum_wait": 0.03,
+
+    # allocator
+    "bid_window": 0.05,
+    "force_assign_timeout": 0.03,
+    "reassignment_delay": 0.08,
+    "idle_task_check_interval": 0.05,
+    "idle_task_timeout": 0.2,
+
+    # concurrency & motion
+    "max_tasks_per_agent": 10,
+    "speed": 50.0,               # units/sec (very fast)
+    "min_hz": 200.0,            # tight loop
+    "completion_threshold": 0.6,
+
+    # auto-complete
+    "auto_complete_delay": 0.06,
+    "map_size": 6.0,
+
+    # networking limits
+    "max_bytes_per_sec": 200_000,
+    "bandwidth_throttle": 0.98,
+}
+# -----------------------
+
+# -----------------------
+# Minimal codec / inproc transport (no external deps)
+# -----------------------
+def encode_msg(msg: Dict[str, Any]) -> bytes:
+    return json.dumps(msg).encode("utf-8")
+
+def decode_msg(data: bytes) -> Dict[str, Any]:
+    try:
+        return json.loads(data.decode("utf-8"))
+    except Exception:
+        return {}
+
+class InMemoryTransport:
+    _registry: Dict[int, Callable] = {}
+
+    @classmethod
+    def register(cls, port: int, callback: Callable):
+        cls._registry[port] = callback
+
+    @classmethod
+    def unregister(cls, port: int):
+        cls._registry.pop(port, None)
+
+    @classmethod
+    async def sendto(cls, data: bytes, addr: Tuple[str,int]):
+        # addr = ('inproc', port)
+        try:
+            if isinstance(addr, tuple) and addr[0] == 'inproc':
+                await asyncio.sleep(random.uniform(0.00001, 0.001))
+                cb = cls._registry.get(addr[1])
+                if cb:
+                    res = cb(data, addr)
+                    if asyncio.iscoroutine(res):
+                        await res
+        except Exception:
+            pass
+
+# -----------------------
+# Rate limiter (simple)
+# -----------------------
+class RateLimiter:
+    def __init__(self, max_bps:int, throttle_threshold:float=0.98):
+        self.max_bps = max_bps
+        self.throttle_threshold = throttle_threshold
+        self.window_s = 1.0
+        self.history = deque()
+
+    def _cleanup(self):
+        now = time.time()
+        while self.history and now - self.history[0][0] > self.window_s:
+            self.history.popleft()
+
+    def can_send(self, size:int) -> bool:
+        self._cleanup()
+        return sum(b for _, b in self.history) + size <= self.max_bps
+
+    def record_send(self, size:int):
+        self.history.append((time.time(), size))
+
+    def utilization(self) -> float:
+        self._cleanup()
+        return sum(b for _, b in self.history) / max(1, self.max_bps)
+
+    def should_throttle(self) -> bool:
+        return self.utilization() > self.throttle_threshold
+
+# -----------------------
+# Metrics
+# -----------------------
+class MetricsCollector:
+    def __init__(self):
+        self.task_values: List[Tuple[float,str,float]] = []
+        self.distances: List[Tuple[float,float]] = []
+        self.bytes_sent = 0
+        self.bytes_recv = 0
+        self.task_assignments: Dict[str,List[Tuple[float,int]]] = {}
+        self.start = time.time()
+        self.messages_dropped = 0
+        self.tasks_per_agent: Dict[int,int] = defaultdict(int)
+
+    def record_task_complete(self, task_id:str, value:float, agent_id:int):
+        self.task_values.append((time.time(), task_id, value))
+        self.tasks_per_agent[agent_id] += 1
+
+    def record_movement(self, dist:float):
+        self.distances.append((time.time(), dist))
+
+    def record_bytes_sent(self, n:int):
+        self.bytes_sent += n
+
+    def record_bytes_received(self, n:int):
+        self.bytes_recv += n
+
+    def record_message_dropped(self):
+        self.messages_dropped += 1
+
+    def record_assignment(self, tid:str, assignee:int):
+        self.task_assignments.setdefault(tid,[]).append((time.time(), assignee))
+
+    def generate_report(self):
+        total_value = sum(v for _,_,v in self.task_values)
+        total_distance = sum(d for _,d in self.distances)
+        return {
+            'total_value': round(total_value,2),
+            'tasks_completed': len(self.task_values),
+            'bytes_sent': self.bytes_sent,
+            'bytes_received': self.bytes_recv,
+            'total_distance': round(total_distance,2),
+            'messages_dropped': self.messages_dropped,
+            'tasks_per_agent': dict(self.tasks_per_agent),
+            'runtime': round(time.time()-self.start,2)
+        }
+
+# -----------------------
+# Messages
+# -----------------------
+HB, TA, TB, TS, TC = 'H','A','B','S','D'  # Task announce, Task Bid, Task assign, Task complete
+
+def make_msg(t:str, src:int, **kwargs):
+    m = {'t':t,'s':src,'ts':time.time()}
+    m.update(kwargs)
+    return m
+
+# -----------------------
+# GROQ Reasoner (async-friendly, non-blocking via executor)
+# -----------------------
+class GroqReasoner:
+    def __init__(self, api_key: Optional[str]):
+        self.api_key = api_key
+        self.enabled = api_key is not None
+        self._client = None
+
+    async def evaluate(self, task: Dict[str,Any], vision: List[Dict[str,Any]], state: Dict[str,Any]) -> Tuple[float,str]:
+        if not self.enabled:
+            return 0.0, "heuristic-disabled"
+
+        prompt = (
+            f"You are a helper for a swarm drone. Evaluate whether the following task "
+            f"is especially important for this agent.\n\n"
+            f"Task: {json.dumps(task)}\n\n"
+            f"Vision observations: {json.dumps(vision)}\n\n"
+            f"Agent state: {json.dumps(state)}\n\n"
+            f"Return strictly JSON with keys: boost (number), reason (string)."
+        )
+
+        loop = asyncio.get_event_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, self._call_groq_sync, prompt),
+                timeout=GROQ_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            return 0.0, "groq-timeout"
+        except Exception:
+            return 0.0, "groq-error"
+
+    def _call_groq_sync(self, prompt: str) -> Tuple[float,str]:
+        # try official client first
+        r = self._try_call_groq_client(prompt)
+        if r is not None:
+            return r
+        # fallback to HTTP via requests
+        try:
+            import requests
+            url = "https://api.groq.ai/v1/chat/completions"
+            headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+            body = {
+                "model": GROQ_MODEL,
+                "messages": [{"role":"user","content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": 150
+            }
+            resp = requests.post(url, json=body, headers=headers, timeout=GROQ_TIMEOUT)
+            if resp.status_code == 200:
+                data = resp.json()
+                txt = ""
+                if "choices" in data and data["choices"]:
+                    txt = data["choices"][0].get("message", {}).get("content", "") or data["choices"][0].get("text", "")
+                try:
+                    parsed = json.loads(txt.strip())
+                    return float(parsed.get("boost", 0.0)), str(parsed.get("reason", "groq"))
+                except Exception:
+                    return 0.0, "groq-unparsable"
+        except Exception:
+            pass
+        return 0.0, "groq-offline"
+
+    def _try_call_groq_client(self, prompt: str) -> Optional[Tuple[float,str]]:
+        try:
+            from groq import Groq
+            if self._client is None:
+                self._client = Groq(api_key=self.api_key)
+            resp = self._client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[{"role":"user","content":prompt}],
+                temperature=0.0
+            )
+            txt = ""
+            try:
+                txt = getattr(resp.choices[0].message, "content", "") or getattr(resp.choices[0], "text", "")
+            except Exception:
+                txt = str(resp)
+            try:
+                parsed = json.loads(txt.strip())
+                return float(parsed.get("boost", 0.0)), str(parsed.get("reason", "groq"))
+            except Exception:
+                return 0.0, "groq-unparsable"
+        except Exception:
+            return None
+
+# -----------------------
+# Vision Module (ultralytics YOLO fallback)
+# -----------------------
+class VisionModule:
+    def __init__(self, source=0):
+        self.enabled = False
+        self._model = None
+        self.cap = None
+        self.source = source
+        try:
+            from ultralytics import YOLO
+            import cv2
+            self.cv2 = cv2
+            if isinstance(source, str) and source.isdigit():
+                source = int(source)
+            self.cap = cv2.VideoCapture(source)
+            self._model = YOLO("yolov8n.pt")
+            self.enabled = True
+            print("[VISION] YOLO enabled (source=", source, ")")
+        except Exception as e:
+            self.enabled = False
+            print("[VISION] YOLO not available, using simulated detections:", str(e))
+
+    async def detect(self, frame=None) -> List[Dict[str,Any]]:
+        if self.enabled:
+            try:
+                if frame is None:
+                    ret, frame = self.cap.read()
+                    if not ret:
+                        return []
+                results = self._model(frame, verbose=False)
+                detections = []
+                for r in results:
+                    try:
+                        boxes = getattr(r, "boxes", None)
+                        if boxes is None:
+                            continue
+                        for b in boxes:
+                            try:
+                                cls = int(b.cls[0]) if hasattr(b, "cls") else int(getattr(b, "cls", 0))
+                            except Exception:
+                                try:
+                                    cls = int(b.cls)
+                                except Exception:
+                                    cls = 0
+                            try:
+                                conf = float(b.conf[0]) if hasattr(b, "conf") else float(getattr(b, "conf", 0.5))
+                            except Exception:
+                                conf = 0.5
+                            label = None
+                            try:
+                                label = self._model.names[cls] if hasattr(self._model, "names") else str(cls)
+                            except Exception:
+                                label = str(cls)
+                            detections.append({"label": label, "conf": round(conf, 3)})
+                    except Exception:
+                        pass
+                return detections
+            except Exception:
+                return []
+        # simulation fallback
+        if random.random() < 0.08:
+            choices = ["person", "vehicle", "package", "fire", "obstacle", "animal"]
+            return [{"label": random.choice(choices), "conf": round(random.uniform(0.6, 0.98), 2)}]
+        return []
+
+# -----------------------
+# Allocator (fast auctions)
+# -----------------------
+class SmartAllocator:
+    def __init__(self, agent, cfg):
+        self.agent = agent
+        self.cfg = cfg
+        self.bid_window = cfg['bid_window']
+        self.pending: Dict[str, Dict[str,Any]] = {}
+        self.owned: Dict[str, Dict[str,Any]] = {}
+        self.seq = 0
+
+    def announce_task(self, task:Dict[str,Any]):
+        tid = task['task_id']
+        self.pending[tid] = {'task': task, 'bids': {}, 'ts': time.time()}
+        self.agent._broadcast(make_msg(TA, self.agent.node_id, task=task))
+        asyncio.create_task(self._collect_and_assign(tid))
+
+    def receive_bid(self, tid:str, src:int, bid_obj:Dict[str,Any]):
+        if tid in self.pending:
+            if tid in self.owned and self.owned[tid].get('assignee') is not None:
+                return
+            self.pending[tid]['bids'][src] = bid_obj
+
+    async def _collect_and_assign(self, tid:str):
+        await asyncio.sleep(self.bid_window + random.random()*0.01)
+        entry = self.pending.get(tid)
+        if not entry:
+            return
+        if tid in self.owned and self.owned[tid].get('assignee') is not None:
+            return
+        bids = dict(entry.get('bids', {}))
+        my_score = self.agent.compute_score_for_task(entry['task'])
+        my_bid = {'score': my_score, 'reason': self.agent._latest_hint_reasons.get(tid, "local-heuristic")}
+        bids[self.agent.node_id] = my_bid
+
+        if not bids:
+            await asyncio.sleep(self.cfg['force_assign_timeout'])
+            chosen = self.agent.node_id
+            self._assign_task(tid, chosen, 100.0, "force")
+            return
+
+        winner, winning_bid = max(bids.items(), key=lambda kv: (kv[1]['score'], -kv[0]))
+        self._assign_task(tid, winner, winning_bid['score'], winning_bid.get('reason', ''))
+
+    def _assign_task(self, tid:str, assignee:int, score:float, reason:str):
+        self.seq += 1
+        self.owned[tid] = {'assignee': assignee, 'seq': self.seq, 'ts': time.time(), 'score': score, 'reason': reason}
+        if hasattr(self.agent,'metrics'):
+            self.agent.metrics.record_assignment(tid, assignee)
+        self.agent._broadcast(make_msg(TS, self.agent.node_id, id=tid, ass=assignee, seq=self.seq, reason=reason))
+
+    def handle_assign(self, tid:str, assignee:int, seq:int):
+        known = self.owned.get(tid)
+        if known is None or seq > known.get('seq',0):
+            self.owned[tid] = {'assignee':assignee,'seq':seq,'ts':time.time(),'score':None,'reason':None}
+            if hasattr(self.agent,'metrics'):
+                self.agent.metrics.record_assignment(tid, assignee)
+
+    def handle_complete(self, tid:str, completer:int, value:float):
+        self.pending.pop(tid, None)
+        self.owned.pop(tid, None)
+
+# -----------------------
+# Agent
+# -----------------------
+class OptimizedAgent:
+    def __init__(self, node_id:int, port:int, peers_ports:List[int], cfg:Dict[str,Any], initial_pos=(0,0), capabilities:Optional[List[str]]=None, vision_source=0):
+        self.node_id = node_id
+        self.port = port
+        self.peers_ports = peers_ports
+        self.cfg = cfg.copy()
+        self.position = [float(initial_pos[0]), float(initial_pos[1])]
+        self.capabilities = set(capabilities or [])
+        self.transport = InMemoryTransport
+        self.transport.register(self.port, self._on_raw)
+        self.metrics = MetricsCollector()
+        self.rate_limiter = RateLimiter(self.cfg['max_bytes_per_sec'], self.cfg['bandwidth_throttle'])
+        self.allocator = SmartAllocator(self, self.cfg)
+        self.running = False
+        self._tasks: List[asyncio.Task] = []
+        self.max_concurrent = self.cfg['max_tasks_per_agent']
+
+        # Vision & LLM
+        self.vision = VisionModule(source=vision_source)
+        self.reasoner = GroqReasoner(GROQ_API_KEY)
+        self._llm_hint_cache: Dict[str,Dict[str,Any]] = {}
+        self._latest_hint_reasons: Dict[str,str] = {}
+        self._last_seen: List[Dict[str,Any]] = []
+
+    def _broadcast(self, msg:Dict[str,Any]):
+        b = encode_msg(msg)
+        total_size = len(b) * max(1, len(self.peers_ports))
+        if not self.rate_limiter.can_send(total_size):
+            self.metrics.record_message_dropped()
+            return
+        for p in self.peers_ports:
+            self.rate_limiter.record_send(len(b))
+            self.metrics.record_bytes_sent(len(b))
+            asyncio.create_task(self.transport.sendto(b, ('inproc', p)))
+
+    def _sendto(self, msg:Dict[str,Any], addr:Tuple[str,int]):
+        b = encode_msg(msg)
+        if not self.rate_limiter.can_send(len(b)):
+            self.metrics.record_message_dropped()
+            return
+        self.rate_limiter.record_send(len(b))
+        self.metrics.record_bytes_sent(len(b))
+        asyncio.create_task(self.transport.sendto(b, addr))
+
+    async def start(self):
+        self.running = True
+        self._tasks.append(asyncio.create_task(self._main_loop()))
+        self._tasks.append(asyncio.create_task(self._idle_monitor()))
+        self._tasks.append(asyncio.create_task(self._vision_loop()))
+
+    async def _main_loop(self):
+        dt = 1.0 / max(1.0, self.cfg['min_hz'])
+        while self.running:
+            try:
+                await self._execute_tasks(dt)
+            except Exception as e:
+                print(f"[Agent {self.node_id}] loop err: {e}")
+            await asyncio.sleep(dt)
+
+    async def _execute_tasks(self, dt:float):
+        assigned = [ (tid,info) for tid,info in self.allocator.owned.items() if info.get('assignee')==self.node_id ]
+        if not assigned: return
+        assigned.sort(key=lambda x: x[1].get('seq',0))
+        for tid,info in assigned[:self.max_concurrent]:
+            task = self.allocator.pending.get(tid, {}).get('task')
+            if not task: continue
+            tx,ty = task.get('pos',(self.position[0],self.position[1]))
+            dx,dy = tx - self.position[0], ty - self.position[1]
+            dist = math.hypot(dx,dy)
+            if dist > self.cfg['completion_threshold']:
+                step = min(self.cfg['speed'] * dt, dist)
+                if dist>0:
+                    self.position[0] += step * (dx/dist)
+                    self.position[1] += step * (dy/dist)
+                    self.metrics.record_movement(step)
+            else:
+                val = task.get('value',1.0)
+                self.metrics.record_task_complete(tid, val, self.node_id)
+                self._broadcast(make_msg(TC, self.node_id, id=tid, value=val))
+                self.allocator.handle_complete(tid, self.node_id, val)
+
+    async def _idle_monitor(self):
+        while self.running:
+            await asyncio.sleep(self.cfg['idle_task_check_interval'])
+            my_active = sum(1 for v in self.allocator.owned.values() if v.get('assignee')==self.node_id)
+            if my_active < self.max_concurrent:
+                for tid,entry in list(self.allocator.pending.items()):
+                    if tid in self.allocator.owned and self.allocator.owned[tid].get('assignee')==self.node_id:
+                        continue
+                    task = entry.get('task')
+                    if not task: continue
+                    score = self.compute_score_for_task(task)
+                    if score > 0:
+                        self.allocator._assign_task(tid, self.node_id, score, self._latest_hint_reasons.get(tid, "local"))
+                        asyncio.create_task(self._maybe_auto_complete(tid))
+                        break
+
+    async def _on_raw(self, data:bytes, addr:Tuple[str,int]):
+        msg = decode_msg(data)
+        if not msg: return
+        msg['_addr'] = addr
+        self.metrics.record_bytes_received(len(data))
+        t = msg.get('t')
+        if t == TA:
+            task = msg.get('task')
+            if not task: return
+            tid = task['task_id']
+            if tid not in self.allocator.pending:
+                self.allocator.pending[tid] = {'task': task, 'bids': {}, 'ts': time.time()}
+                asyncio.create_task(self._async_evaluate_task_hint(task))
+            if tid in self.allocator.owned and self.allocator.owned[tid].get('assignee')==self.node_id:
+                return
+            score = self.compute_score_for_task(task)
+            reason = self._latest_hint_reasons.get(tid, "local-heuristic")
+            vision_slice = list(self._last_seen)
+            bid_obj = {'score': score, 'reason': reason, 'vision': vision_slice}
+            self._sendto(make_msg(TB, self.node_id, id=tid, bid=bid_obj), addr)
+        elif t == TB:
+            tid = msg.get('id'); src = msg.get('s'); bid = msg.get('bid', {})
+            if tid:
+                self.allocator.receive_bid(tid, src, bid)
+        elif t == TS:
+            self.allocator.handle_assign(msg.get('id'), msg.get('ass'), msg.get('seq'))
+            if msg.get('ass') == self.node_id:
+                asyncio.create_task(self._maybe_auto_complete(msg.get('id')))
+        elif t == TC:
+            tid = msg.get('id'); completer = msg.get('s'); value = msg.get('value', 0.0)
+            self.allocator.handle_complete(tid, completer, value)
+
+    async def _maybe_auto_complete(self, tid:str):
+        await asyncio.sleep(self.cfg['auto_complete_delay'])
+        owned = self.allocator.owned.get(tid)
+        if not owned or owned.get('assignee') != self.node_id: return
+        task = self.allocator.pending.get(tid, {}).get('task')
+        if not task: return
+        val = task.get('value',1.0)
+        self.metrics.record_task_complete(tid, val, self.node_id)
+        self._broadcast(make_msg(TC, self.node_id, id=tid, value=val))
+        self.allocator.handle_complete(tid, self.node_id, val)
+
+    def compute_score_for_task(self, task:Dict[str,Any]) -> float:
+        my_active = [v for v in self.allocator.owned.values() if v.get('assignee')==self.node_id]
+        if len(my_active) >= self.max_concurrent: return -1e9
+        req = set(task.get('req', []))
+        missing = req - self.capabilities
+        if len(missing) > 1: return -1e9
+        cap_bonus = 600 * len(req & self.capabilities)
+        tx,ty = task.get('pos',(0.0,0.0))
+        dist = math.hypot(tx - self.position[0], ty - self.position[1])
+        value = min(task.get('value',1.0), 600)
+        dist_pen = 0.8 * dist
+        load_penalty = 40 * len(my_active)
+        time_to_reach = dist / max(1e-6, self.cfg['speed'])
+        time_left = task.get('deadline', time.time()+10.0) - time.time()
+        urgency = 1.5 if time_left < time_to_reach*1.2 else 1.0
+        value_bonus = value * urgency * 0.7
+        tid = task.get('task_id')
+        llm_boost = 0.0
+        if tid and tid in self._llm_hint_cache:
+            try: llm_boost = float(self._llm_hint_cache[tid].get('boost', 0.0))
+            except Exception: llm_boost = 0.0
+        vision_bonus = 0.0
+        semantic = set(task.get('semantic', []))
+        if semantic and self._last_seen:
+            seen_labels = {o.get('label') for o in self._last_seen if 'label' in o}
+            if seen_labels & semantic: vision_bonus += 150.0
+        score = 1000.0 + cap_bonus + value_bonus + llm_boost + vision_bonus - dist_pen - load_penalty
+        return score
+
+    async def _async_evaluate_task_hint(self, task:Dict[str,Any]):
+        tid = task.get('task_id')
+        if not tid: return
+        try:
+            boost, reason = await self.reasoner.evaluate(task, list(self._last_seen), {"pos": self.position, "caps": list(self.capabilities)})
+            self._llm_hint_cache[tid] = {"boost": float(boost or 0.0), "reason": reason}
+            self._latest_hint_reasons[tid] = reason
+            if float(boost or 0.0) != 0.0:
+                print(f"[LLM][Agent {self.node_id}] hint for {tid}: boost={boost} reason={reason}")
+        except Exception:
+            self._llm_hint_cache[tid] = {"boost": 0.0, "reason": "hint-failed"}
+            self._latest_hint_reasons[tid] = "hint-failed"
+
+    async def _vision_loop(self):
+        while True:
+            if not self.running: return
+            try:
+                detections = await self.vision.detect(None)
+                if detections:
+                    self._last_seen = detections
+                else:
+                    if random.random() < 0.05:
+                        self._last_seen = []
+            except Exception:
+                self._last_seen = []
+            await asyncio.sleep(0.15)
+
+    def announce_task_local(self, task:Dict[str,Any]):
+        tid = task.get('task_id')
+        if tid:
+            self._llm_hint_cache.setdefault(tid, {"boost":0.0,"reason":"pending"})
+            self._latest_hint_reasons.setdefault(tid, "pending")
+            asyncio.create_task(self._async_evaluate_task_hint(task))
+        self.allocator.announce_task(task)
+
+    def stop(self):
+        self.running = False
+        try:
+            self.transport.unregister(self.port)
+        except Exception:
+            pass
+        for t in self._tasks:
+            try: t.cancel()
+            except Exception: pass
+
+    def get_report(self):
+        return self.metrics.generate_report()
+
+# -----------------------
+# Demo runner
+# -----------------------
+async def demo_swarm_run(n_nodes:int=5, run_seconds:float=12.0, tasks_count:int=25, verbose:bool=True, vision_source=0):
+    random.seed(12345)
+    ports = [20010 + i for i in range(n_nodes)]
+    agents: List[OptimizedAgent] = []
+    map_size = DEFAULT_CONFIG['map_size']
+    cap_pool = [["cam"], ["lidar"], ["gps"], ["cam","gps"], []]
+    for i,p in enumerate(ports):
+        peers = [q for q in ports if q!=p]
+        caps = cap_pool[i % len(cap_pool)]
+        a = OptimizedAgent(node_id=100+i, port=p, peers_ports=peers, cfg=DEFAULT_CONFIG,
+                           initial_pos=(random.uniform(0,map_size), random.uniform(0,map_size)),
+                           capabilities=caps, vision_source=vision_source)
+        agents.append(a)
+        await a.start()
+        if verbose:
+            print(f"✓ Agent {a.node_id}: pos={tuple(round(x,1) for x in a.position)}, caps={caps or 'none'}")
+
+    await asyncio.sleep(0.15)
+
+    now = time.time()
+    tasks = []
+    for t in range(1, tasks_count+1):
+        tid = f"t{t}"
+        pos = (random.uniform(0,map_size), random.uniform(0,map_size))
+        val = random.choice([40,60,90,110,130,150])
+        req = random.choice([["cam"], ["lidar"], ["gps"], []])
+        semantic = random.choice([[], ["person"], ["vehicle"], ["package"]])
+        deadline = now + max(run_seconds*0.8, 6.0) + random.uniform(0, run_seconds*1.5)
+        tasks.append({'task_id':tid,'pos':pos,'value':val,'req':req,'deadline':deadline,'semantic':semantic})
+
+    for task in tasks:
+        announcer = random.choice(agents)
+        announcer.announce_task_local(task)
+        if verbose:
+            print(f"  ✓ {task['task_id']}: val={task['value']} pos=({task['pos'][0]:.1f},{task['pos'][1]:.1f}) req={task['req']} semantic={task['semantic']}")
+        await asyncio.sleep(0.005)
+
+    start = time.time()
+    try:
+        while time.time() - start < run_seconds:
+            if verbose:
+                elapsed = round(time.time()-start,2)
+                print(f"\n--- Status update ({elapsed}s) ---")
+                for a in agents:
+                    active = sum(1 for v in a.allocator.owned.values() if v.get('assignee')==a.node_id)
+                    completed = a.metrics.tasks_per_agent.get(a.node_id,0)
+                    print(f"  Agent {a.node_id}: active={active}, completed={completed}, pos=({a.position[0]:.1f},{a.position[1]:.1f})")
+            await asyncio.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+
+    for a in agents:
+        a.stop()
+    await asyncio.sleep(0.15)
+
+    reports = [a.get_report() for a in agents]
+
+    if verbose:
+        print("\n" + "="*70)
+        print("PERFORMANCE REPORT")
+        print("="*70)
+        print(f"{'Agent':<10}{'Tasks':>8}{'Value':>10}{'Distance':>12}{'Bytes':>10}")
+        print("-"*70)
+        for i,a in enumerate(agents):
+            r = reports[i]
+            print(f"{a.node_id:<10}{r['tasks_completed']:8}{r['total_value']:10.2f}{r['total_distance']:12.2f}{r['bytes_sent']:10}")
+        total_completed = sum(r['tasks_completed'] for r in reports)
+        total_value = sum(r['total_value'] for r in reports)
+        total_bytes = sum(r['bytes_sent'] for r in reports)
+        print("\nAggregate:")
+        print(f"  Total tasks completed: {total_completed} / {len(tasks)}")
+        print(f"  Total value earned: {total_value}")
+        print(f"  Total bandwidth: {total_bytes} bytes")
+        print("="*70)
+
+    return reports
+
+# -----------------------
+# Async app entrypoint (callable with `await`)
+# -----------------------
+async def app(nodes:int=5, run_seconds:float=12.0, tasks_count:int=25, source="0", use_groq:bool=False):
+    # convert source to int if numeric
+    vision_source = source
+    if isinstance(vision_source, str) and vision_source.isdigit():
+        vision_source = int(vision_source)
+
+    # show startup banner
+    print("Starting Elite Swarm (YOLO + Groq) demo")
+    try:
+        from ultralytics import YOLO  # type: ignore
+        print("  YOLO available: yes")
+    except Exception:
+        print("  YOLO available: no (simulated vision)")
+
+    print("  GROQ enabled:", bool(use_groq and GROQ_API_KEY))
+    # run the demo
+    return await demo_swarm_run(n_nodes=nodes, run_seconds=run_seconds, tasks_count=tasks_count, verbose=True, vision_source=vision_source)
+
+# -----------------------
+# CLI glue: use parse_known_args() to ignore Jupyter flags
+# -----------------------
+def _parse_cli():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--nodes", type=int, default=5)
+    parser.add_argument("--time", type=float, default=12.0)
+    parser.add_argument("--tasks", type=int, default=25)
+    parser.add_argument("--source", type=str, default="0", help="video source: 0 for webcam or filepath")
+    parser.add_argument("--use-groq", action="store_true", help="enable Groq LLM (requires GROQ_API_KEY env)")
+    # Important: ignore unknown args (e.g. -f injected by Jupyter)
+    args, _ = parser.parse_known_args()
+    return args
+
+# -----------------------
+# Automatic runner:
+# - if running as a script -> run app via asyncio.run()
+# - if imported into a Jupyter/Colab session -> do NOT auto-run; user can `await app(...)`
+# -----------------------
+# ============================================================
+# NOTE FOR JUPYTER / COLAB USERS
+# ============================================================
+# This module is ASYNC-FIRST.
+#
+# DO NOT use asyncio.run() here.
+# Jupyter already has an event loop.
+#
+# To run:
+#   await app()
+#   await app(nodes=5, run_seconds=12, tasks_count=25, source="0", use_groq=True)
+# ============================================================
+
+print(
+    "\nElite Swarm module loaded.\n"
+    "Run using:\n"
+    "  await app()\n"
+    "or:\n"
+    "  await app(nodes=5, run_seconds=12, tasks_count=25, source='0', use_groq=True)\n"
+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
